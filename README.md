@@ -166,10 +166,14 @@ Endpoints (all require `Authorization: Bearer <PODCASTPAL_INTEGRATION_TOKEN>`):
 | `PODCASTPAL_MEDIA_HOSTS` | yes | Comma-separated approved media hostnames, e.g. `audio.example.com`. |
 | `PODCASTPAL_INTEGRATION_FEED_IDS` | no | Comma-separated feed IDs to narrow the token further (recommended for the pilot: just the test feed). |
 
+### Pilot / rollout
+
+Enable this only on **staging**, with `PODCASTPAL_INTEGRATION_FEED_IDS` set to the throwaway feed. Leave `PODCASTPAL_INTEGRATION_TOKEN` unset in production: the API then answers 503 and cannot create anything. Annual episodes created through the API are ordinary recurring episodes: one row, one media URL, GUID `episode_<id>_<year>`; the feed shows only the prior occurrence until the release, then only the new one (regression-tested in `tests/test_feed_lifecycle.py`). Ordinary episodes still age out by the feed's `retention_period`; feeds with `all_recurring` on never age anything out, so keep it off on the pilot feed.
+
 ### Database change
 
 `episode.publishing_id VARCHAR(64)` (nullable) plus unique index `ix_episode_publishing_id`. Applied automatically and idempotently by the startup migration in `app.py`; existing rows get `NULL`.
 
 ### Tests
 
-`TEST_DATABASE_URL=postgresql://user@host/scratch python -m unittest tests.test_integration_api` (needs a throwaway Postgres; skipped otherwise).
+`TEST_DATABASE_URL=postgresql://user@host/scratch python -m unittest tests.test_integration_api tests.test_feed_lifecycle` (needs a throwaway Postgres; skipped otherwise).

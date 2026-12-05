@@ -22,6 +22,7 @@ if TEST_DB:
     os.environ['PODCASTPAL_INTEGRATION_TOKEN'] = TOKEN
     os.environ['PODCASTPAL_INTEGRATION_USER_EMAIL'] = 'owner@example.test'
     os.environ['PODCASTPAL_MEDIA_HOSTS'] = HOST
+    os.environ['PODCASTPAL_INTEGRATION_FEED_SCOPE'] = 'all_owned'
 
 
 def freeze(year, month, day, hour, minute=0):

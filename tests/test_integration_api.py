@@ -20,6 +20,7 @@ if TEST_DB:
     os.environ['PODCASTPAL_INTEGRATION_TOKEN'] = TOKEN
     os.environ['PODCASTPAL_INTEGRATION_USER_EMAIL'] = 'owner@example.test'
     os.environ['PODCASTPAL_MEDIA_HOSTS'] = HOST
+    os.environ['PODCASTPAL_INTEGRATION_FEED_SCOPE'] = 'all_owned'
 
 
 def media_url(pid=None):
@@ -95,7 +96,8 @@ class IntegrationApiTests(unittest.TestCase):
         r = self.post(self.payload(feed_id=self.other_feed.id))
         self.assertEqual(r.status_code, 404)
 
-    def test_feed_allowlist_narrows_scope(self):
+    def test_restricted_mode_narrows_scope(self):
+        os.environ['PODCASTPAL_INTEGRATION_FEED_SCOPE'] = 'restricted'
         os.environ['PODCASTPAL_INTEGRATION_FEED_IDS'] = '999999'
         try:
             r = self.client.get('/api/integration/v1/feeds', headers=self.auth())
@@ -103,6 +105,7 @@ class IntegrationApiTests(unittest.TestCase):
             self.assertEqual(self.post(self.payload()).status_code, 404)
         finally:
             del os.environ['PODCASTPAL_INTEGRATION_FEED_IDS']
+            os.environ['PODCASTPAL_INTEGRATION_FEED_SCOPE'] = 'all_owned'
 
     def test_disabled_without_token(self):
         saved = os.environ.pop('PODCASTPAL_INTEGRATION_TOKEN')

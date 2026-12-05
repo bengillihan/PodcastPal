@@ -147,7 +147,8 @@ Endpoints (all require `Authorization: Bearer <PODCASTPAL_INTEGRATION_TOKEN>`):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/integration/v1/feeds` | `{"feeds":[{"id","name"}]}` – feeds the integration may publish to |
+| `GET` | `/api/integration/v1/feeds` | `{"feeds":[{"id","name"}],"mode","can_create_feeds"}` – feeds the integration may publish to (queried fresh every call) |
+| `POST` | `/api/integration/v1/feeds` | Create a feed under the integration owner (idempotent; opt-in, `all_owned` mode only) |
 | `POST` | `/api/integration/v1/episodes` | Create an episode (idempotent) |
 
 `POST` body (JSON): `publishing_id` (UUID, the idempotency key), `feed_id`, `title` (≤200), `description`, `media_url`, `file_size` (positive integer bytes, ≤ 2³¹−1), `release_at` (ISO 8601 **with UTC offset**), `is_recurring` (bool).
@@ -164,16 +165,26 @@ Endpoints (all require `Authorization: Bearer <PODCASTPAL_INTEGRATION_TOKEN>`):
 | `PODCASTPAL_INTEGRATION_TOKEN` | yes | Bearer secret, ≥32 chars (e.g. `openssl rand -hex 32`). Unset/short disables the API (503). |
 | `PODCASTPAL_INTEGRATION_USER_EMAIL` | yes | Email of the PodcastPal user whose feeds the token may touch. Ownership is enforced server-side. |
 | `PODCASTPAL_MEDIA_HOSTS` | yes | Comma-separated approved media hostnames, e.g. `audio.example.com`. |
-| `PODCASTPAL_INTEGRATION_FEED_IDS` | no | Comma-separated feed IDs to narrow the token further (recommended for the pilot: just the test feed). |
+| `PODCASTPAL_INTEGRATION_FEED_SCOPE` | no | Unset or `restricted` (default): only the feeds in `PODCASTPAL_INTEGRATION_FEED_IDS`. `all_owned`: every feed owned by `PODCASTPAL_INTEGRATION_USER_EMAIL`, including feeds created later. Any other value denies everything (503). |
+| `PODCASTPAL_INTEGRATION_FEED_IDS` | in `restricted` mode | Comma-separated positive feed IDs. **Empty, blank, or malformed (e.g. `15,abc`, `15;16`, trailing comma) is a configuration error that denies everything (503), never full access.** Ignored in `all_owned` mode. |
+| `PODCASTPAL_INTEGRATION_ALLOW_FEED_CREATION` | no | `true` lets the integration create feeds. Honored only in `all_owned` mode (a feed created in `restricted` mode would be unreachable). |
 
 ### Pilot / rollout
 
 Enable this only on **staging**, with `PODCASTPAL_INTEGRATION_FEED_IDS` set to the throwaway feed. Leave `PODCASTPAL_INTEGRATION_TOKEN` unset in production: the API then answers 503 and cannot create anything. Annual episodes created through the API are ordinary recurring episodes: one row, one media URL, GUID `episode_<id>_<year>`; the feed shows only the prior occurrence until the release, then only the new one (regression-tested in `tests/test_feed_lifecycle.py`). Ordinary episodes still age out by the feed's `retention_period`; feeds with `all_recurring` on never age anything out, so keep it off on the pilot feed.
 
+### Feed discovery and feed creation
+
+- **Discovery (`all_owned`)**: `GET /feeds` returns every feed the owner has, queried fresh each time, so a feed made in the dashboard (or via the API) is visible immediately with no config change. Ownership is enforced in the query used by **both** listing and `POST /episodes`; another user's feed is a 404, indistinguishable from a nonexistent one.
+- **Creating feeds**: `POST /feeds` with JSON `{creation_id (UUID), name (≤200), description (≤4000, optional), retention_period (1-3650, default 30), all_recurring (bool, default false)}`. The feed is always created under the integration owner (any owner field in the body is ignored). `201` on creation, `200` with the same feed when `creation_id` is replayed (so double-clicks, retries and timeouts can't duplicate it; the first request's values win). `409 feed_name_exists` if the owner already has a feed with that name (case-insensitive) under a *different* `creation_id`. `403` if creation isn't enabled. It creates a feed only: no episodes, no changes to existing feeds.
+- **Restricted** stays the default so existing installs behave as before, with one tightening: an empty/malformed `PODCASTPAL_INTEGRATION_FEED_IDS` used to mean "all of the owner's feeds"; it now denies everything.
+
 ### Database change
+
+`feed.creation_id VARCHAR(64)` (nullable) with unique index `ix_feed_creation_id`, added automatically and idempotently at startup (NULL for existing feeds), alongside `episode.publishing_id` below.
 
 `episode.publishing_id VARCHAR(64)` (nullable) plus unique index `ix_episode_publishing_id`. Applied automatically and idempotently by the startup migration in `app.py`; existing rows get `NULL`.
 
 ### Tests
 
-`TEST_DATABASE_URL=postgresql://user@host/scratch python -m unittest tests.test_integration_api tests.test_feed_lifecycle` (needs a throwaway Postgres; skipped otherwise).
+`TEST_DATABASE_URL=postgresql://user@host/scratch python -m unittest tests.test_integration_api tests.test_feed_lifecycle tests.test_feed_discovery` (needs a throwaway Postgres; skipped otherwise).

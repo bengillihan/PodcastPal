@@ -27,12 +27,16 @@ class Feed(db.Model):
     last_rss_access = db.Column(db.DateTime, nullable=True)
     retention_period = db.Column(db.Integer, default=90)
     all_recurring = db.Column(db.Boolean, default=False)
+    # Idempotency key for feeds created through the integration API (NULL for
+    # feeds made in the dashboard). Unique index in table_args.
+    creation_id = db.Column(db.String(64), nullable=True)
     episodes = db.relationship('Episode', backref='feed', lazy='dynamic', cascade='all, delete-orphan')  # Use dynamic loading and cascade deletes
     
     __table_args__ = (
         db.Index('ix_feed_user_id', 'user_id'),
         db.Index('ix_feed_url_slug', 'url_slug'),
         db.Index('ix_feed_user_created', 'user_id', 'created_at'),  # Composite index for dashboard queries
+        db.Index('ix_feed_creation_id', 'creation_id', unique=True),
     )
 
     def regenerate_url_slug(self):

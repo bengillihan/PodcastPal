@@ -6,10 +6,21 @@ Security model
   environment. It is only ever sent server-to-server, never to a browser.
 * The token is bound to a single PodcastPal user
   (``PODCASTPAL_INTEGRATION_USER_EMAIL``). The server only lists or writes to
-  feeds that user owns, and may be narrowed further with
-  ``PODCASTPAL_INTEGRATION_FEED_IDS``. The caller never chooses the owner.
-* The API can only create episodes. It cannot read episodes, edit, delete, or
-  touch feed settings.
+  feeds that user owns. The caller never chooses the owner.
+* Which of the owner's feeds are reachable is an explicit server-side mode
+  (``PODCASTPAL_INTEGRATION_FEED_SCOPE``):
+  - unset / ``restricted`` (default): only the IDs in
+    ``PODCASTPAL_INTEGRATION_FEED_IDS``. An empty, malformed or all-invalid
+    list is a configuration error and *denies everything* (never full access).
+  - ``all_owned``: every feed the owner has, including feeds created later.
+    ``PODCASTPAL_INTEGRATION_FEED_IDS`` is ignored in this mode.
+  Any other value is a configuration error and denies everything.
+* Creating feeds is a separate opt-in (``PODCASTPAL_INTEGRATION_ALLOW_FEED_CREATION``)
+  and only works in ``all_owned`` mode, since a created feed would otherwise be
+  unreachable. Feeds are always created under the owner, with a client
+  ``creation_id`` as idempotency key.
+* The API can create feeds (when enabled) and episodes. It cannot read
+  episodes, edit or delete anything, or change existing feed settings.
 * Media URLs must be https on a host listed in ``PODCASTPAL_MEDIA_HOSTS``. The
   server never fetches them (no SSRF surface); the caller supplies the exact
   byte size, which is stored in ``Episode.file_size`` and used in the RSS
@@ -24,6 +35,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 import pytz
+from slugify import slugify
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
 
@@ -81,25 +93,50 @@ def _authenticate():
     return user
 
 
+SCOPE_RESTRICTED = 'restricted'
+SCOPE_ALL_OWNED = 'all_owned'
+
+
+def _misconfigured(detail):
+    # Fail closed: a bad scope setting must never widen access.
+    logger.error('Integration scope misconfigured: %s', detail)
+    return ApiError(503, 'integration_misconfigured', 'Integration feed scope is not configured correctly.')
+
+
+def _scope_mode():
+    raw = os.environ.get('PODCASTPAL_INTEGRATION_FEED_SCOPE', '').strip().lower()
+    if raw in ('', SCOPE_RESTRICTED):
+        return SCOPE_RESTRICTED
+    if raw == SCOPE_ALL_OWNED:
+        return SCOPE_ALL_OWNED
+    raise _misconfigured('unknown PODCASTPAL_INTEGRATION_FEED_SCOPE value')
+
+
 def _allowed_feed_ids():
-    """Optional extra allowlist; None means every feed the owner has."""
+    """Strictly parse the restricted-mode allowlist, or raise (deny all)."""
     raw = os.environ.get('PODCASTPAL_INTEGRATION_FEED_IDS', '').strip()
     if not raw:
-        return None
+        raise _misconfigured('restricted mode needs PODCASTPAL_INTEGRATION_FEED_IDS')
     ids = set()
     for part in raw.split(','):
         part = part.strip()
-        if part.isdigit():
-            ids.add(int(part))
+        if not part.isdigit() or not part.isascii() or int(part) < 1:
+            raise _misconfigured('malformed PODCASTPAL_INTEGRATION_FEED_IDS')
+        ids.add(int(part))
     return ids
 
 
 def _scoped_feeds_query(user):
+    """Feeds this integration may touch. Ownership is always enforced here."""
     query = Feed.query.filter(Feed.user_id == user.id)
-    allowed = _allowed_feed_ids()
-    if allowed is not None:
-        query = query.filter(Feed.id.in_(allowed))
+    if _scope_mode() == SCOPE_RESTRICTED:
+        query = query.filter(Feed.id.in_(_allowed_feed_ids()))
     return query
+
+
+def _feed_creation_enabled():
+    flag = os.environ.get('PODCASTPAL_INTEGRATION_ALLOW_FEED_CREATION', '').strip().lower()
+    return flag in ('1', 'true', 'yes', 'on') and _scope_mode() == SCOPE_ALL_OWNED
 
 
 def _allowed_media_hosts():
@@ -173,8 +210,128 @@ def _episode_payload(episode, created):
 @integration_api.route('/feeds', methods=['GET'])
 def list_feeds():
     user = _authenticate()
+    # Queried fresh on every call, so feeds created after deployment appear.
     feeds = _scoped_feeds_query(user).order_by(Feed.name).all()
-    return jsonify({'feeds': [{'id': f.id, 'name': f.name} for f in feeds]})
+    return jsonify({
+        'feeds': [{'id': f.id, 'name': f.name} for f in feeds],
+        'mode': _scope_mode(),
+        'can_create_feeds': _feed_creation_enabled(),
+    })
+
+
+MAX_FEED_NAME_LENGTH = 200
+MAX_FEED_DESCRIPTION_LENGTH = 4000
+DEFAULT_RETENTION_DAYS = 30
+MAX_RETENTION_DAYS = 3650
+
+
+def _feed_payload(feed, created):
+    return {
+        'created': created,
+        'feed': {
+            'id': feed.id,
+            'name': feed.name,
+            'retention_period': feed.retention_period,
+            'all_recurring': bool(feed.all_recurring),
+            'rss_url': request.host_url.rstrip('/') + f'/feed/{feed.url_slug}/rss',
+        },
+    }
+
+
+def _unique_slug(name, attempt):
+    base = slugify(name) or 'feed'
+    if attempt == 0:
+        candidate, counter = base, 1
+        while Feed.query.filter_by(url_slug=candidate).first() is not None:
+            candidate = f'{base}-{counter}'
+            counter += 1
+        return candidate
+    return f'{base}-{uuid.uuid4().hex[:6]}'
+
+
+@integration_api.route('/feeds', methods=['POST'])
+def create_feed():
+    user = _authenticate()
+    if not _feed_creation_enabled():
+        raise ApiError(403, 'feed_creation_disabled', 'Feed creation is not enabled for this integration.')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ApiError(400, 'invalid_json', 'Request body must be a JSON object.')
+
+    try:
+        creation_id = str(uuid.UUID(str(data.get('creation_id'))))
+    except (ValueError, AttributeError, TypeError):
+        raise ApiError(400, 'invalid_creation_id', 'creation_id must be a UUID.')
+
+    # Idempotent replay first: a retry of the same request must return the same
+    # feed even though its name now "already exists".
+    existing = Feed.query.filter_by(creation_id=creation_id).first()
+    if existing is not None:
+        return _feed_replay(existing, user)
+
+    name = data.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_FEED_NAME_LENGTH:
+        raise ApiError(400, 'invalid_name', 'name is required (max %d characters).' % MAX_FEED_NAME_LENGTH)
+    name = name.strip()
+    description = data.get('description') or ''
+    if not isinstance(description, str) or len(description) > MAX_FEED_DESCRIPTION_LENGTH:
+        raise ApiError(400, 'invalid_description', 'description must be a string of at most %d characters.' % MAX_FEED_DESCRIPTION_LENGTH)
+    retention = data.get('retention_period', DEFAULT_RETENTION_DAYS)
+    if isinstance(retention, bool) or not isinstance(retention, int) or not 1 <= retention <= MAX_RETENTION_DAYS:
+        raise ApiError(400, 'invalid_retention_period', 'retention_period must be 1-%d days.' % MAX_RETENTION_DAYS)
+    all_recurring = data.get('all_recurring', False)
+    if not isinstance(all_recurring, bool):
+        raise ApiError(400, 'invalid_all_recurring', 'all_recurring must be a boolean.')
+
+    same_name = Feed.query.filter(
+        Feed.user_id == user.id, db.func.lower(Feed.name) == name.lower()
+    ).first()
+    if same_name is not None:
+        response = jsonify({
+            'error': 'feed_name_exists',
+            'message': 'A feed with that name already exists.',
+            'feed': {'id': same_name.id, 'name': same_name.name},
+        })
+        response.status_code = 409
+        return response
+
+    for attempt in range(5):
+        feed = Feed(
+            user_id=user.id, name=name, description=description,
+            url_slug=_unique_slug(name, attempt), retention_period=retention,
+            all_recurring=all_recurring, creation_id=creation_id,
+        )
+        db.session.add(feed)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            # Lost a race on creation_id (concurrent retry) -> replay; else slug clash -> retry.
+            existing = Feed.query.filter_by(creation_id=creation_id).first()
+            if existing is not None:
+                return _feed_replay(existing, user)
+            continue
+        except Exception:
+            db.session.rollback()
+            logger.exception('Failed to create feed via integration API')
+            raise ApiError(500, 'save_failed', 'Feed could not be saved.')
+        _invalidate_dashboard_counts()
+        logger.info('Integration API created feed %s', feed.id)
+        response = jsonify(_feed_payload(feed, created=True))
+        response.status_code = 201
+        return response
+    raise ApiError(500, 'save_failed', 'Feed could not be saved.')
+
+
+def _feed_replay(existing, user):
+    if existing.user_id != user.id:
+        raise ApiError(409, 'creation_id_conflict', 'creation_id was already used.')
+    return jsonify(_feed_payload(existing, created=False)), 200
+
+
+def _invalidate_dashboard_counts():
+    from query_optimizer import QueryOptimizer
+    QueryOptimizer.cleanup_query_cache()
 
 
 @integration_api.route('/episodes', methods=['POST'])

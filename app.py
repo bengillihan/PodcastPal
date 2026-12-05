@@ -148,6 +148,24 @@ with app.app_context():
                 "ON episode (publishing_id)"
             ))
 
+            # Add feed.creation_id (idempotency key for API-created feeds).
+            db.session.execute(db.text("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'feed' AND column_name = 'creation_id'
+                    ) THEN
+                        ALTER TABLE feed ADD COLUMN creation_id VARCHAR(64);
+                        RAISE NOTICE 'Added creation_id column to feed table';
+                    END IF;
+                END $$;
+            """))
+            db.session.execute(db.text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_feed_creation_id "
+                "ON feed (creation_id)"
+            ))
+
             # One-time migration: set all_recurring=TRUE for all feeds except
             # "other summaries" and "other ccfw/awan" feeds, but only if no
             # feed has been set to TRUE yet (guards against re-applying).

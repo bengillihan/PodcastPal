@@ -58,11 +58,17 @@ class Episode(db.Model):
     release_date = db.Column(db.DateTime, nullable=False)
     is_recurring = db.Column(db.Boolean, default=False)
     file_size = db.Column(db.Integer, nullable=True)
+    # Client-supplied idempotency key for episodes created through the
+    # integration API. NULL for every episode created in the dashboard/CSV, so
+    # existing rows are unaffected. Covered by a unique index (table_args) so a
+    # retried request can never create a second episode.
+    publishing_id = db.Column(db.String(64), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     __table_args__ = (
         db.Index('ix_episode_feed_id', 'feed_id'),
         db.Index('ix_episode_release_date', 'release_date'),
+        db.Index('ix_episode_publishing_id', 'publishing_id', unique=True),
         db.Index('ix_episode_feed_date', 'feed_id', 'release_date'),  # Composite index for feed episode queries
     )
 

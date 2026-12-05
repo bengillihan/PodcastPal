@@ -84,6 +84,11 @@ def cache_feed(feed_id, content):
     _feed_cache[feed_id] = (current_time, content)
     logger.info(f"Updated RSS feed cache for feed_id: {feed_id} at {current_time}")
 
+# SSRF allowlist for the legacy HEAD-request size lookup. Deliberately limited
+# to Dropbox/Google Drive: audio published through the integration API (see
+# integration_api.py) lives on a separate media host, never goes through this
+# lookup, and carries its exact byte size in Episode.file_size instead. Do not
+# add that host or arbitrary URLs here.
 ALLOWED_HOSTS = [
     'dl.dropboxusercontent.com',
     'www.dropbox.com',
@@ -273,7 +278,8 @@ def _generate_rss_content(feed, force=False):
 
         logger.info(f"Processing {len(sorted_episodes)} episodes for feed '{feed.name}' (from last {lookback_days} days)")
 
-        # Use stored file sizes — avoids live Dropbox requests on every RSS generation
+        # Use stored file sizes — avoids live Dropbox requests on every RSS generation.
+        # Integration-API episodes always have an exact size stored at creation.
         episode_sizes = {ep: str(ep.file_size) if ep.file_size else "0" for ep in sorted_episodes}
 
         for episode in sorted_episodes:

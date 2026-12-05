@@ -129,6 +129,25 @@ with app.app_context():
                 END $$;
             """))
 
+            # Add publishing_id (idempotency key for the integration API).
+            # The unique index allows many NULLs, so existing episodes are fine.
+            db.session.execute(db.text("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'episode' AND column_name = 'publishing_id'
+                    ) THEN
+                        ALTER TABLE episode ADD COLUMN publishing_id VARCHAR(64);
+                        RAISE NOTICE 'Added publishing_id column to episode table';
+                    END IF;
+                END $$;
+            """))
+            db.session.execute(db.text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_episode_publishing_id "
+                "ON episode (publishing_id)"
+            ))
+
             # One-time migration: set all_recurring=TRUE for all feeds except
             # "other summaries" and "other ccfw/awan" feeds, but only if no
             # feed has been set to TRUE yet (guards against re-applying).
@@ -178,6 +197,9 @@ with app.app_context():
         return User.query.get(int(user_id))
 
     import routes
+
+    from integration_api import integration_api
+    app.register_blueprint(integration_api)
     
     # Add connection cleanup middleware
     @app.teardown_appcontext

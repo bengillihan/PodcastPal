@@ -136,3 +136,40 @@ title, description, audio_url, release_date, is_recurring
 - `release_date` format: `YYYY-MM-DD HH:MM` or `MM/DD/YY HH:MM`
 - `is_recurring`: `TRUE` or `FALSE`
 - `audio_url`: standard Dropbox share link — the app converts it automatically
+
+---
+
+## Integration API (publishing from TextToMP3Speech)
+
+A small server-to-server API lets the TextToMP3Speech converter register an episode after it has uploaded the MP3 to Cloudflare R2. Existing feed URLs, GUIDs, scheduling, annual repeats, retention and Dropbox episodes are unchanged.
+
+Endpoints (all require `Authorization: Bearer <PODCASTPAL_INTEGRATION_TOKEN>`):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/integration/v1/feeds` | `{"feeds":[{"id","name"}]}` – feeds the integration may publish to |
+| `POST` | `/api/integration/v1/episodes` | Create an episode (idempotent) |
+
+`POST` body (JSON): `publishing_id` (UUID, the idempotency key), `feed_id`, `title` (≤200), `description`, `media_url`, `file_size` (positive integer bytes, ≤ 2³¹−1), `release_at` (ISO 8601 **with UTC offset**), `is_recurring` (bool).
+
+- **201** `created: true` on first save; **200** `created: false` with the same episode if `publishing_id` was already saved (a retry never makes a second episode). **409** if that `publishing_id` belongs to another feed.
+- `release_at` is converted to Pacific wall time, which is how `Episode.release_date` is stored everywhere else. A past or current time publishes now; a future time is scheduled (the feed refreshes hourly, so it appears at the first refresh after that time).
+- `media_url` must be `https`, on a host in `PODCASTPAL_MEDIA_HOSTS`, with no credentials/port/query/fragment and a plain `.mp3` path. The server never fetches it; the supplied `file_size` is stored in `Episode.file_size` and emitted as the enclosure `length`. `feed_generator.ALLOWED_HOSTS` (Dropbox/Google Drive) is intentionally unchanged.
+- The affected feed's RSS caches are invalidated after the commit.
+
+### Environment variables
+
+| Name | Required | Meaning |
+| --- | --- | --- |
+| `PODCASTPAL_INTEGRATION_TOKEN` | yes | Bearer secret, ≥32 chars (e.g. `openssl rand -hex 32`). Unset/short disables the API (503). |
+| `PODCASTPAL_INTEGRATION_USER_EMAIL` | yes | Email of the PodcastPal user whose feeds the token may touch. Ownership is enforced server-side. |
+| `PODCASTPAL_MEDIA_HOSTS` | yes | Comma-separated approved media hostnames, e.g. `audio.example.com`. |
+| `PODCASTPAL_INTEGRATION_FEED_IDS` | no | Comma-separated feed IDs to narrow the token further (recommended for the pilot: just the test feed). |
+
+### Database change
+
+`episode.publishing_id VARCHAR(64)` (nullable) plus unique index `ix_episode_publishing_id`. Applied automatically and idempotently by the startup migration in `app.py`; existing rows get `NULL`.
+
+### Tests
+
+`TEST_DATABASE_URL=postgresql://user@host/scratch python -m unittest tests.test_integration_api` (needs a throwaway Postgres; skipped otherwise).
